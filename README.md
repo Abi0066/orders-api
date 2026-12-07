@@ -12,12 +12,15 @@ from a bad one.
 
 | Path | Purpose | Notes |
 |---|---|---|
-| `GET /health` | liveness summary | `{status, version, env, fail_mode, fail_rate}` |
+| `GET /health` | liveness summary | `{status, version, env, fail_mode, fail_rate, chaos}` |
 | `GET /ready` | readiness probe | 200 as soon as the server listens |
 | `GET /live` | liveness probe | 200, never depends on upstreams |
 | `GET /api/orders` | the business endpoint | 500 when degrading (see `FAIL_RATE`) |
 | `GET /api/orders/:id` | single order | 404 when unknown |
 | `GET /metrics` | Prometheus exposition | `prom-client`, registry per process |
+| `POST /chaos/crash` | crash demo | 202, then `exit 1`; only with `CHAOS_ENABLED=true` |
+| `POST /chaos/leak?mb_per_s=8` | memory-leak demo | retains 1–64 MiB/s until OOMKilled; only with `CHAOS_ENABLED=true` |
+| `DELETE /chaos/leak` | stop the leak | releases the retained memory |
 
 Every response carries `X-App-Version: <APP_VERSION>`, which is how the demo proves
 which version actually served a request (`v2` after a rollback, `v3` during a canary).
@@ -31,10 +34,18 @@ which version actually served a request (`v2` after a rollback, `v3` during a ca
 | `APP_ENV` | `demo` | free-form label |
 | `FAIL_RATE` | `0` | percentage (0–100) of `/api/orders` requests that return 500 |
 | `FAIL_MODE` | – | shorthand: `true` means `FAIL_RATE=100` |
+| `CHAOS_ENABLED` | `false` | `true` registers the `/chaos/*` routes; otherwise they answer 404 |
 
 `FAIL_RATE` is what makes the demo interesting: a canary degrading 40 % of its
 traffic is a much better test of an analysis threshold than a service that is
 either up or down.
+
+The `/chaos` routes feed the incident demos of the platform that deploys this
+API: a crash loop, and a leak that ends in an OOMKill. The leak retains Buffers,
+which live outside the V8 heap and are filled with a non-zero byte, so the
+container's memory grows at once and the kernel kills it (exit 137) before
+Node's own heap limit can fire. Checked with `podman run --memory=128m`: about
+16 MiB per second, `OOMKilled` after 8 seconds at `mb_per_s=16`.
 
 ## Metrics
 

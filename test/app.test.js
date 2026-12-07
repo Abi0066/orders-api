@@ -56,15 +56,16 @@ test('endpoints', async (t) => {
   });
 });
 
-test('FAIL_RATE=100 makes /api/orders fail', async (t) => {
-  const port = PORT + 500;
+// Start src/app.js in a child process with extra environment, and wait until it
+// answers. The chaos routes are read from the environment at load time, so they
+// can only be tested this way.
+async function startChild(t, port, env) {
   const child = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'app.js')], {
-    env: { ...process.env, PORT: String(port), APP_VERSION: 'v3', FAIL_RATE: '100' },
+    env: { ...process.env, PORT: String(port), ...env },
     stdio: 'ignore',
   });
+  const exited = new Promise((resolve) => child.once('exit', (code) => resolve(code)));
   t.after(() => child.kill('SIGTERM'));
-
-  // wait for the port to answer
   for (let i = 0; i < 50; i += 1) {
     try {
       await fetch(`http://127.0.0.1:${port}/live`);
@@ -73,10 +74,59 @@ test('FAIL_RATE=100 makes /api/orders fail', async (t) => {
       await new Promise((r) => setTimeout(r, 100));
     }
   }
+  return { base: `http://127.0.0.1:${port}`, exited };
+}
 
-  const res = await fetch(`http://127.0.0.1:${port}/api/orders`);
+test('FAIL_RATE=100 makes /api/orders fail', async (t) => {
+  const { base } = await startChild(t, PORT + 500, { APP_VERSION: 'v3', FAIL_RATE: '100' });
+
+  const res = await fetch(`${base}/api/orders`);
   assert.equal(res.status, 500);
-  const health = await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.json());
+  const health = await fetch(`${base}/health`).then((r) => r.json());
   assert.equal(health.fail_mode, true);
   assert.equal(health.fail_rate, 100);
+});
+
+test('chaos routes do not exist unless CHAOS_ENABLED=true', async (t) => {
+  const server = app.listen(PORT + 1, '127.0.0.1');
+  await new Promise((r) => server.once('listening', r));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${PORT + 1}`;
+
+  for (const [method, p] of [['POST', '/chaos/crash'], ['POST', '/chaos/leak'], ['DELETE', '/chaos/leak']]) {
+    const res = await fetch(base + p, { method });
+    assert.equal(res.status, 404, `${method} ${p} should be 404`);
+  }
+  assert.equal((await fetch(`${base}/health`).then((r) => r.json())).chaos, false);
+});
+
+test('POST /chaos/leak retains memory until DELETE /chaos/leak', async (t) => {
+  const { base } = await startChild(t, PORT + 600, { CHAOS_ENABLED: 'true' });
+  const leakedBytes = async () => {
+    const text = await fetch(`${base}/metrics`).then((r) => r.text());
+    return Number(text.match(/^orders_api_chaos_leaked_bytes (\d+)/m)[1]);
+  };
+
+  assert.equal((await fetch(`${base}/health`).then((r) => r.json())).chaos, true);
+  assert.equal((await fetch(`${base}/chaos/leak?mb_per_s=0`, { method: 'POST' })).status, 400);
+  assert.equal((await fetch(`${base}/chaos/leak?mb_per_s=65`, { method: 'POST' })).status, 400);
+  assert.equal((await fetch(`${base}/chaos/leak?mb_per_s=1.5`, { method: 'POST' })).status, 400);
+
+  const res = await fetch(`${base}/chaos/leak?mb_per_s=2`, { method: 'POST' });
+  assert.equal(res.status, 202);
+  await new Promise((r) => setTimeout(r, 2500));
+  assert.ok((await leakedBytes()) >= 4 * 1024 * 1024, 'at least two 2 MiB chunks retained');
+
+  const stop = await fetch(`${base}/chaos/leak`, { method: 'DELETE' });
+  assert.equal(stop.status, 200);
+  assert.equal(await leakedBytes(), 0);
+});
+
+test('POST /chaos/crash answers 202, then exits with code 1', async (t) => {
+  const { base, exited } = await startChild(t, PORT + 700, { CHAOS_ENABLED: 'true' });
+
+  const res = await fetch(`${base}/chaos/crash`, { method: 'POST' });
+  assert.equal(res.status, 202);
+  assert.equal((await res.json()).chaos, 'crash');
+  assert.equal(await exited, 1);
 });
