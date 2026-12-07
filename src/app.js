@@ -16,6 +16,10 @@ const FAIL_RATE = Number(
 );
 const FAIL_MODE = FAIL_RATE > 0;
 const ENV = process.env.APP_ENV || 'demo';
+// Failure modes for the platform's incident demos (crash loop, OOMKill). Off by
+// default: the /chaos routes only exist when CHAOS_ENABLED=true.
+const CHAOS_ENABLED = process.env.CHAOS_ENABLED === 'true';
+const LEAK_MAX_MB_PER_S = 64;
 
 /* ------------------------------------------------------------------ metrics */
 
@@ -60,6 +64,21 @@ app.use((req, res, next) => {
   next();
 });
 
+// Memory retained by the leak mode, so the demo can be followed in Prometheus
+// next to container_memory_working_set_bytes.
+const leaked = [];
+let leakedBytes = 0;
+let leakTimer = null;
+
+new client.Gauge({
+  name: 'orders_api_chaos_leaked_bytes',
+  help: 'Bytes deliberately retained by POST /chaos/leak.',
+  registers: [register],
+  collect() {
+    this.set(leakedBytes);
+  },
+});
+
 /* ----------------------------------------------------------------- endpoints */
 
 app.get('/health', (req, res) => {
@@ -69,6 +88,7 @@ app.get('/health', (req, res) => {
     env: ENV,
     fail_mode: FAIL_MODE,
     fail_rate: FAIL_RATE,
+    chaos: CHAOS_ENABLED,
   });
 });
 
@@ -107,6 +127,49 @@ app.get('/api/orders/:id', (req, res) => {
   res.json({ version: APP_VERSION, order });
 });
 
+if (CHAOS_ENABLED) {
+  // Crash: answer first, then exit with code 1. Called repeatedly, it drives the
+  // container into CrashLoopBackOff.
+  app.post('/chaos/crash', (req, res) => {
+    // eslint-disable-next-line no-console
+    console.error('chaos: crash requested, exiting with code 1');
+    res.on('finish', () => process.exit(1));
+    res.status(202).json({ chaos: 'crash', version: APP_VERSION });
+  });
+
+  // Leak: retain mb_per_s MiB every second until the kernel OOM-kills the
+  // container (exit 137). Buffers live outside the V8 heap, so Node's own heap
+  // limit never fires first, and they are filled with a non-zero byte: every
+  // page is written, hence counted in the container's memory at once (a
+  // zero-filled allocation can stay lazily mapped).
+  app.post('/chaos/leak', (req, res) => {
+    const mbPerS = Number(req.query.mb_per_s ?? 8);
+    if (!Number.isInteger(mbPerS) || mbPerS < 1 || mbPerS > LEAK_MAX_MB_PER_S) {
+      return res.status(400).json({
+        error: `mb_per_s must be an integer between 1 and ${LEAK_MAX_MB_PER_S}`,
+      });
+    }
+    if (leakTimer) clearInterval(leakTimer);
+    leakTimer = setInterval(() => {
+      const chunk = Buffer.alloc(mbPerS * 1024 * 1024, 0x61);
+      leaked.push(chunk);
+      leakedBytes += chunk.length;
+    }, 1000);
+    // eslint-disable-next-line no-console
+    console.error(`chaos: leaking ${mbPerS} MiB/s`);
+    res.status(202).json({ chaos: 'leak', mb_per_s: mbPerS, leaked_bytes: leakedBytes });
+  });
+
+  // Stop the leak and release what it retained.
+  app.delete('/chaos/leak', (req, res) => {
+    if (leakTimer) clearInterval(leakTimer);
+    leakTimer = null;
+    leaked.length = 0;
+    leakedBytes = 0;
+    res.json({ chaos: 'leak', stopped: true });
+  });
+}
+
 app.get('/metrics', async (req, res) => {
   res.set('Content-Type', register.contentType);
   res.end(await register.metrics());
@@ -122,7 +185,7 @@ function start() {
   const server = app.listen(PORT, '0.0.0.0', () => {
     // eslint-disable-next-line no-console
     console.log(
-      `orders-api ${APP_VERSION} listening on :${PORT} (env=${ENV}, fail_rate=${FAIL_RATE}%)`
+      `orders-api ${APP_VERSION} listening on :${PORT} (env=${ENV}, fail_rate=${FAIL_RATE}%, chaos=${CHAOS_ENABLED})`
     );
   });
 
