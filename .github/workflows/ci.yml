@@ -55,8 +55,12 @@ jobs:
       contents: read
       packages: write   # push to ghcr.io
       id-token: write   # keyless signing: OIDC token -> short-lived Fulcio certificate
+    # Two merges in a row publish in order, so `latest` ends on the newest one.
+    concurrency:
+      group: publish
+      cancel-in-progress: false
     env:
-      IMAGE: ghcr.io/abi0066/orders-api:sha-${{ github.sha }}
+      IMAGE: ghcr.io/abi0066/orders-api
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -70,13 +74,15 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push image
+        id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: true
-          tags: |
-            ghcr.io/abi0066/orders-api:sha-${{ github.sha }}
-            ghcr.io/abi0066/orders-api:latest
+          tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
+          # The runtime stage runs `apk upgrade`: a cached layer would bring back
+          # the packages of the day it was built.
+          no-cache-filters: runtime
           # buildx attaches build provenance and an SPDX SBOM as OCI attestations
           # next to the image, readable with `docker buildx imagetools inspect`.
           provenance: true
@@ -90,7 +96,7 @@ jobs:
       - name: Trivy scan of the published image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: ${{ env.IMAGE }}
+          image-ref: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
           version: v0.76.2
           format: table
           severity: CRITICAL,HIGH
@@ -105,11 +111,15 @@ jobs:
       # signature is attached to the digest, i.e. to the exact bytes that were
       # scanned just above.
       - name: Sign the image (keyless)
-        run: |
-          digest=$(docker buildx imagetools inspect "ghcr.io/abi0066/orders-api:sha-${{ github.sha }}" \
-            --format '{{json .Manifest}}' | jq -r .digest)
-          echo "signing ghcr.io/abi0066/orders-api@${digest}"
-          cosign sign --yes "ghcr.io/abi0066/orders-api@${digest}"
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      # `latest` moves only once the image is scanned and signed.
+      - name: Tag as latest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: docker buildx imagetools create --tag "${IMAGE}:latest" "${IMAGE}@${DIGEST}"
 
       # The sha tag is immutable, so the GitOps repository can pin exactly what was
       # built, scanned and signed. Nothing here bumps orders-gitops: that commit is a
