@@ -1,15 +1,22 @@
 # syntax=docker/dockerfile:1
+# The base image is pinned by digest: the tag moves, the digest does not.
+# Dependabot proposes the new one.
+
 # --- build stage: install production dependencies only -----------------------
-FROM node:22-alpine AS deps
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS deps
 WORKDIR /app
 COPY package.json package-lock.json* ./
 RUN npm ci --omit=dev
 
 # --- runtime stage -----------------------------------------------------------
-FROM node:22-alpine AS runtime
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS runtime
 ENV NODE_ENV=production \
     PORT=3000
 WORKDIR /app
+
+# CVE-2026-124747 (HIGH): fixed by Alpine in busybox 1.38.0-r12, not yet in the
+# base image. Remove once the pinned digest ships it.
+RUN apk upgrade --no-cache busybox busybox-binsh ssl_client
 
 # node:alpine ships an unprivileged "node" user (uid 1000). Running as it is what
 # lets the Rollout use runAsNonRoot + readOnlyRootFilesystem without extra setup.
