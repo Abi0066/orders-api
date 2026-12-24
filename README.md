@@ -93,7 +93,8 @@ plus `APP_VERSION`/`FAIL_RATE`, so a failure can be reproduced without touching 
 ## CI
 
 `.github/workflows/ci.yml` runs the test suite, builds the image, scans it with Trivy
-(fails on CRITICAL/HIGH, fixed versions only), pushes it to GHCR and signs it:
+(fails on CRITICAL/HIGH, fixed versions only). On `main`, a separate job, the only one
+allowed to write, pushes it to GHCR, scans the published image and signs it:
 
 ```
 ghcr.io/abi0066/orders-api:sha-<commit>   (immutable)

@@ -5,17 +5,16 @@ on:
     branches: [main]
   pull_request:
 
+# Read-only by default: only the publish job may write to GHCR and sign.
 permissions:
   contents: read
-  packages: write   # push to ghcr.io from the image job
-  id-token: write   # keyless signing: OIDC token -> short-lived Fulcio certificate
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
           cache: npm
@@ -26,9 +25,9 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: docker/setup-buildx-action@v4.4.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build image for scanning
         run: docker build -t orders-api:ci .
@@ -37,7 +36,7 @@ jobs:
       # `ignore-unfixed` keeps the signal actionable instead of blocking on base
       # image issues nobody can patch from here.
       - name: Trivy image scan
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: orders-api:ci
           version: v0.76.2
@@ -46,25 +45,44 @@ jobs:
           ignore-unfixed: true
           exit-code: "1"
 
-      # Publishing happens only after the scan passes, and only on main: a pull
-      # request builds and scans, it does not create a package version.
+  # Runs only on main, after the scan: a pull request builds and scans, it does
+  # not create a package version, and its token can neither publish nor sign.
+  publish:
+    needs: image
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write   # push to ghcr.io
+      id-token: write   # keyless signing: OIDC token -> short-lived Fulcio certificate
+    # Two merges in a row publish in order, so `latest` ends on the newest one.
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+    env:
+      IMAGE: ghcr.io/abi0066/orders-api
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
       - name: Log in to GHCR
-        if: github.event_name == 'push'
-        uses: docker/login-action@v4.8.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push image
-        if: github.event_name == 'push'
-        uses: docker/build-push-action@v7.4.0
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: true
-          tags: |
-            ghcr.io/abi0066/orders-api:sha-${{ github.sha }}
-            ghcr.io/abi0066/orders-api:latest
+          tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
+          # The runtime stage runs `apk upgrade`: a cached layer would bring back
+          # the packages of the day it was built.
+          no-cache-filters: runtime
           # buildx attaches build provenance and an SPDX SBOM as OCI attestations
           # next to the image, readable with `docker buildx imagetools inspect`.
           provenance: true
@@ -72,27 +90,41 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # This job builds again, on another runner: scan the published bytes before
+      # signing them. An image that fails here stays unsigned, so the platform's
+      # Kyverno policy refuses it.
+      - name: Trivy scan of the published image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+          version: v0.76.2
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
       - name: Install cosign
-        if: github.event_name == 'push'
-        uses: sigstore/cosign-installer@v4.1.3
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
 
       # Keyless: the workflow's OIDC token is exchanged for a short-lived
       # certificate, so there is no long-lived signing key to store or leak. The
       # signature is attached to the digest, i.e. to the exact bytes that were
-      # scanned two steps earlier.
+      # scanned just above.
       - name: Sign the image (keyless)
-        if: github.event_name == 'push'
-        run: |
-          digest=$(docker buildx imagetools inspect "ghcr.io/abi0066/orders-api:sha-${{ github.sha }}" \
-            --format '{{json .Manifest}}' | jq -r .digest)
-          echo "signing ghcr.io/abi0066/orders-api@${digest}"
-          cosign sign --yes "ghcr.io/abi0066/orders-api@${digest}"
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      # `latest` moves only once the image is scanned and signed.
+      - name: Tag as latest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: docker buildx imagetools create --tag "${IMAGE}:latest" "${IMAGE}@${DIGEST}"
 
       # The sha tag is immutable, so the GitOps repository can pin exactly what was
       # built, scanned and signed. Nothing here bumps orders-gitops: that commit is a
       # deliberate release step, not a side effect of a merge.
       - name: Summary
-        if: github.event_name == 'push'
         run: |
           {
             echo "### Image published, scanned and signed"
